@@ -197,18 +197,25 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
         """Parse the LLM extraction response into ExtractedMedication objects."""
         json_str = _extract_json(raw)
         data = json.loads(json_str)
-        meds = data.get("medications", [])
+        if not isinstance(data, dict):
+            raise TypeError("Expected an extraction object")
+        meds = data["medications"]
         if not isinstance(meds, list):
             raise TypeError(f"Expected 'medications' to be a list, got {type(meds)}")
+        for medication in meds:
+            if not isinstance(medication, dict):
+                raise TypeError("Expected a medication object")
+            name = medication.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise TypeError("Expected a non-empty medication name")
         return [
             ExtractedMedication(
-                name=str(m["name"]).strip(),
+                name=m["name"].strip(),
                 strength=(m.get("strength") or None),
                 form=(m.get("form") or None),
                 context=str(m.get("context", "other")),
             )
             for m in meds
-            if m.get("name")
         ]
 
     def _validate_medications(

@@ -96,10 +96,14 @@ Scribeval stores the following locally:
 
 ## Alternative: Local Evaluation
 
-To avoid sending clinical data to any external API, use the `ManualJudge` (human expert scoring mode, available in Phase 2). In this mode:
-- All evaluation is performed locally
-- No data is transmitted to any external service
-- A human expert scores each dimension using the CLI questionnaire
+The built-in `HumanJudge` supports local scoring. To keep the complete evaluation local,
+use the default dimensions with the standard terminal input and output. Enabling
+medication terminology with a configured FHIR endpoint allows external name lookups.
+
+An `EnsembleJudge` passes its prompt to **every** member, including members of nested
+ensembles. An Anthropic member therefore receives the prompt even if another member is
+a local human judge. Reports identify the built-in judge routes. For custom judges,
+check the implementation to establish where it processes inputs.
 
 ## Data Flow Diagram
 

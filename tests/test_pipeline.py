@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
+from scribeval.clients.fhir import FHIRTerminologyClient
+from scribeval.judges.ensemble import EnsembleJudge
+from scribeval.judges.human import HumanJudge
+from scribeval.judges.llm import LLMJudge
 from scribeval.models.case import EvaluationCase
 from scribeval.models.score import SeverityLevel
 from scribeval.pipeline import (
@@ -134,6 +139,34 @@ class TestPipeline:
         )
         report = pipeline.evaluate_case(sample_case)
         assert "mock" in report.data_flow_disclosure.lower()
+
+    def test_nested_ensemble_discloses_each_judge(self, sample_case, rubrics_dir):
+        # Replace the API method before evaluation. Only synthetic local responses run.
+        with patch("scribeval.judges.llm.anthropic.Anthropic"), patch.object(
+            LLMJudge, "evaluate", side_effect=MockJudge().evaluate
+        ):
+            remote = LLMJudge(model="model-a")
+            local = HumanJudge(canned_response={"score": 0.7})
+            ensemble = EnsembleJudge([local, EnsembleJudge([remote, MockJudge()])])
+            pipeline = EvaluationPipeline(["omission"], ensemble, rubrics_dir)
+            disclosure = pipeline.evaluate_case(sample_case).data_flow_disclosure
+        assert "Anthropic" in disclosure and "model-a" in disclosure
+        assert "human" in disclosure and "mock" in disclosure
+        assert "No clinical data was transmitted to the judge" not in disclosure
+
+    def test_custom_judge_has_no_assumed_processing_location(self, sample_case, rubrics_dir):
+        pipeline = EvaluationPipeline(["omission"], MockJudge(), rubrics_dir)
+        disclosure = pipeline.evaluate_case(sample_case).data_flow_disclosure
+        assert "mock" in disclosure and "unknown" in disclosure.lower()
+
+    def test_terminology_only_disclosure_matches_extraction_path(self, sample_case, rubrics_dir):
+        pipeline = EvaluationPipeline(["medication_terminology"], MockJudge(), rubrics_dir)
+        assert "No judge prompt" in pipeline.evaluate_case(sample_case).data_flow_disclosure
+        pipeline.fhir_client = FHIRTerminologyClient("https://example.invalid/fhir")
+        pipeline.judge = MockJudge({"medications": []})
+        disclosure = pipeline.evaluate_case(sample_case).data_flow_disclosure
+        assert "candidate final note" in disclosure and "example.invalid" in disclosure
+        assert "consultation transcript" not in disclosure and "reference note" not in disclosure
 
     def test_evaluate_pdqi9_dimension(
         self, sample_case: EvaluationCase, rubrics_dir: Path

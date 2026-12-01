@@ -490,6 +490,19 @@ class TestMedicationTerminologyEvaluator:
         assert result.score == 0.0
         assert "Failed to parse" in result.findings[0].description
 
+    @pytest.mark.parametrize("payload", [
+        {}, [], {"score": 0.9}, {"medications": [None]}, {"medications": [{}]},
+        {"medications": [{"name": "   "}]}, {"medications": [{"name": 42}]},
+        {"medications": [{"name": "synthetic"}, {}]},
+    ])
+    def test_invalid_extraction_cannot_score_as_no_medications(self, med_rubric, payload):
+        evaluator = MedicationTerminologyEvaluator(
+            med_rubric, StubJudge(json.dumps(payload)), FakeFHIRClient()
+        )
+        result = evaluator.evaluate(_make_case("Synthetic note"))
+        assert result.confidence == 0 and result.score == 0
+        assert "Failed to parse" in result.reasoning
+
     def test_extraction_prompt_does_not_include_transcript(self, med_rubric):
         """Privacy: the extraction prompt must use only the scribe note,
         never the transcript. Otherwise patient identifiers from the

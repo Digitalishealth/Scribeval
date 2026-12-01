@@ -15,6 +15,8 @@ from scribeval.evaluators import (
     get_evaluator,
 )
 from scribeval.judges.base import BaseJudge
+from scribeval.judges.ensemble import EnsembleJudge
+from scribeval.judges.human import HumanJudge
 from scribeval.judges.llm import LLMJudge
 from scribeval.models.case import EvaluationCase
 from scribeval.models.report import (
@@ -213,51 +215,47 @@ def _generate_summary(scores: list[DimensionScore]) -> str:
     return "\n".join(lines)
 
 
+def _judge_data_flow(judge: BaseJudge, inputs: str) -> str:
+    if isinstance(judge, EnsembleJudge):
+        return "\n".join(_judge_data_flow(member, inputs) for member in judge.inner_judges)
+    if isinstance(judge, LLMJudge):
+        return (
+            f"Anthropic API ({judge.judge_model}): {inputs}. "
+            "Anthropic’s data retention policy applies (https://www.anthropic.com/policies)."
+        )
+    if isinstance(judge, HumanJudge):
+        return f"Built-in human judge (local scoring): {inputs}."
+    return (
+        f"Custom judge ({judge.judge_type}): {inputs}. "
+        "Its processing location and external recipients are unknown to Scribeval."
+    )
+
+
 def _data_flow_statement(
     judge: BaseJudge,
-    dimensions: list[str] | None = None,
+    dimensions: list[str],
     fhir_client: FHIRTerminologyClient | None = None,
+    *,
+    has_reference: bool,
 ) -> str:
-    """Generate explicit disclosure of data handling.
-
-    Discloses every external service that received data during this
-    evaluation. The medication_terminology dimension introduces a second
-    external service (FHIR terminology server) that receives only extracted
-    medication strings — never the transcript or patient identifiers.
-    """
-    parts: list[str] = []
-    if isinstance(judge, LLMJudge):
-        parts.append(
-            f"Evaluation performed using {judge.judge_model} via the Anthropic API. "
-            "The consultation transcript and candidate final note were sent to "
-            "Anthropic's API for evaluation. Anthropic's data retention policy "
-            "applies (see https://www.anthropic.com/policies). No data is stored "
-            "by Scribeval beyond local report files. If a reference note was "
-            "provided, it was also sent to the API as optional adjudication context."
-        )
+    """Describe judge inputs and the configured terminology route for this case."""
+    uses_terminology = "medication_terminology" in dimensions
+    if any(dim != "medication_terminology" for dim in dimensions):
+        inputs = "consultation transcript, candidate final note and scoring criteria"
+        if has_reference:
+            inputs += ", with the reference note as adjudication context"
+    elif uses_terminology and fhir_client is not None:
+        inputs = "candidate final note and medication extraction instructions"
     else:
-        parts.append(
-            f"Evaluation performed locally using {judge.judge_type} scoring. "
-            "No clinical data was transmitted to the judge."
-        )
+        return "No judge prompt or terminology lookup ran. No FHIR client was configured."
 
-    used_fhir = (
-        fhir_client is not None
-        and dimensions is not None
-        and "medication_terminology" in dimensions
-    )
-    if used_fhir:
-        assert fhir_client is not None
+    parts = [_judge_data_flow(judge, inputs)]
+    if uses_terminology and fhir_client is not None:
         parts.append(
-            f"Medication terminology validation sent extracted medication "
-            f"name strings to the FHIR terminology server at "
-            f"{fhir_client.endpoint}. Only medication names (e.g., "
-            f"'amoxicillin') were transmitted — the consultation transcript, "
-            f"patient identifiers, and other clinical context were NOT sent "
-            f"to the FHIR server. For sensitive data, run your own Ontoserver "
-            f"instance and configure SCRIBEVAL_FHIR_TERMINOLOGY_URL."
+            f"FHIR terminology endpoint ({fhir_client.endpoint}): "
+            "configured for extracted medication name lookups. No lookup is needed "
+            "when extraction returns no medications."
         )
-
     return "\n\n".join(parts)
 
 
@@ -464,7 +462,8 @@ class EvaluationPipeline:
             overall_severity=_compute_overall_severity(scores),
             summary=_generate_summary(scores),
             data_flow_disclosure=_data_flow_statement(
-                self.judge, self.dimensions, self.fhir_client
+                self.judge, self.dimensions, self.fhir_client,
+                has_reference=case.reference_note is not None,
             ),
             scribeval_version=__version__,
             reproducibility=_reproducibility_metadata(
