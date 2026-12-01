@@ -14,7 +14,10 @@ from scribeval.evaluators import (
     OPT_IN_DIMENSIONS,
     get_evaluator,
 )
+from scribeval.evaluators.medication_terminology import MedicationTerminologyEvaluator
 from scribeval.judges.base import BaseJudge
+from scribeval.judges.ensemble import EnsembleJudge
+from scribeval.judges.human import HumanJudge
 from scribeval.judges.llm import LLMJudge
 from scribeval.models.case import EvaluationCase
 from scribeval.models.report import (
@@ -24,6 +27,7 @@ from scribeval.models.report import (
     EvaluationReport,
 )
 from scribeval.models.score import DimensionScore, SeverityLevel
+from scribeval.profiling import ProfilingJudge
 from scribeval.reproducibility import ReproducibilityMetadata, content_hash
 from scribeval.rubrics.loader import RubricSchema, load_all_rubrics
 
@@ -160,12 +164,11 @@ def _compute_overall_severity(scores: list[DimensionScore]) -> SeverityLevel:
     return worst
 
 
-def _generate_summary(scores: list[DimensionScore]) -> str:
+def _generate_summary(scores: list[DimensionScore], overall: float) -> str:
     """Generate a human-readable summary of evaluation results."""
     if not scores:
         return "No dimensions evaluated."
 
-    overall = _compute_overall_score(scores)
     worst = _compute_overall_severity(scores)
     penalty = compute_severity_penalty(scores)
 
@@ -213,51 +216,59 @@ def _generate_summary(scores: list[DimensionScore]) -> str:
     return "\n".join(lines)
 
 
-def _data_flow_statement(
-    judge: BaseJudge,
-    dimensions: list[str] | None = None,
-    fhir_client: FHIRTerminologyClient | None = None,
-) -> str:
-    """Generate explicit disclosure of data handling.
-
-    Discloses every external service that received data during this
-    evaluation. The medication_terminology dimension introduces a second
-    external service (FHIR terminology server) that receives only extracted
-    medication strings — never the transcript or patient identifiers.
-    """
-    parts: list[str] = []
-    if isinstance(judge, LLMJudge):
-        parts.append(
-            f"Evaluation performed using {judge.judge_model} via the Anthropic API. "
-            "The consultation transcript and candidate final note were sent to "
-            "Anthropic's API for evaluation. Anthropic's data retention policy "
-            "applies (see https://www.anthropic.com/policies). No data is stored "
-            "by Scribeval beyond local report files. If a reference note was "
-            "provided, it was also sent to the API as optional adjudication context."
+def _judge_data_flow(judge: BaseJudge, inputs: str) -> str:
+    if type(judge) is ProfilingJudge:
+        return _judge_data_flow(judge.inner, inputs)
+    if type(judge) is EnsembleJudge:
+        return "\n".join(_judge_data_flow(member, inputs) for member in judge.inner_judges)
+    if type(judge) is LLMJudge:
+        return f"Anthropic SDK ({judge.api_host}, {judge.judge_model}): {inputs}."
+    if type(judge) is HumanJudge:
+        return (
+            f"Built-in human judge: {inputs}. "
+            "Interactive review uses the configured input and output."
         )
-    else:
-        parts.append(
-            f"Evaluation performed locally using {judge.judge_type} scoring. "
-            "No clinical data was transmitted to the judge."
-        )
-
-    used_fhir = (
-        fhir_client is not None
-        and dimensions is not None
-        and "medication_terminology" in dimensions
+    return (
+        f"Custom judge ({judge.judge_type}): {inputs}. "
+        "Its processing location and external recipients are unknown to Scribeval."
     )
-    if used_fhir:
-        assert fhir_client is not None
-        parts.append(
-            f"Medication terminology validation sent extracted medication "
-            f"name strings to the FHIR terminology server at "
-            f"{fhir_client.endpoint}. Only medication names (e.g., "
-            f"'amoxicillin') were transmitted — the consultation transcript, "
-            f"patient identifiers, and other clinical context were NOT sent "
-            f"to the FHIR server. For sensitive data, run your own Ontoserver "
-            f"instance and configure SCRIBEVAL_FHIR_TERMINOLOGY_URL."
-        )
 
+
+def data_flow_statement(
+    judge: BaseJudge,
+    dimensions: list[str],
+    fhir_client: FHIRTerminologyClient | None = None,
+    *,
+    has_reference: bool,
+    lookup_attempts: int | None = None,
+) -> str:
+    """Describe judge inputs and the configured terminology route for this case."""
+    uses_terminology = "medication_terminology" in dimensions
+    if any(dim != "medication_terminology" for dim in dimensions):
+        inputs = "consultation transcript, candidate final note and scoring criteria"
+        if has_reference:
+            inputs += ", with the reference note as adjudication context"
+        if uses_terminology and fhir_client is not None:
+            inputs += (
+                "; a separate extraction prompt contains the candidate note "
+                "and medication extraction instructions only"
+            )
+    elif uses_terminology and fhir_client is not None:
+        inputs = "candidate final note and medication extraction instructions"
+    else:
+        return "No judge prompt or terminology lookup ran. No FHIR client was configured."
+
+    parts = [_judge_data_flow(judge, inputs)]
+    if uses_terminology and fhir_client is not None:
+        parts.append(
+            f"FHIR terminology endpoint ({fhir_client.endpoint_origin}): "
+            "configured for extracted medication name lookups. No lookup is needed "
+            "when extraction returns no medications."
+        )
+        if lookup_attempts is not None:
+            parts.append(f"Medication name lookups attempted by the evaluator: {lookup_attempts}.")
+    if uses_terminology and fhir_client is None:
+        parts.append("Medication terminology was unavailable. No extraction or lookup ran.")
     return "\n\n".join(parts)
 
 
@@ -425,6 +436,7 @@ class EvaluationPipeline:
         weight_multiplier is applied when computing the overall score.
         """
         scores: list[DimensionScore] = []
+        lookup_attempts = 0
         run_stats: list[DimensionRunStatistics] = []
         consultation_type = case.consultation_type.value
 
@@ -446,13 +458,15 @@ class EvaluationPipeline:
             )
             if self.runs == 1:
                 scores.append(evaluator.evaluate(case))
-                continue
+            else:
+                per_run = [evaluator.evaluate(case) for _ in range(self.runs)]
+                averaged, stats = _aggregate_run_scores(dim, per_run)
+                scores.append(averaged)
+                run_stats.append(stats)
+            if isinstance(evaluator, MedicationTerminologyEvaluator):
+                lookup_attempts += evaluator.lookup_attempts
 
-            per_run = [evaluator.evaluate(case) for _ in range(self.runs)]
-            averaged, stats = _aggregate_run_scores(dim, per_run)
-            scores.append(averaged)
-            run_stats.append(stats)
-
+        overall = _compute_overall_score(scores, specialty_multipliers)
         return EvaluationReport(
             report_id=_generate_id(),
             case_id=case.case_id,
@@ -460,11 +474,13 @@ class EvaluationPipeline:
             candidate_label=case.scribe_note.scribe_product,
             consultation_type=consultation_type,
             dimension_scores=scores,
-            overall_score=_compute_overall_score(scores, specialty_multipliers),
+            overall_score=overall,
             overall_severity=_compute_overall_severity(scores),
-            summary=_generate_summary(scores),
-            data_flow_disclosure=_data_flow_statement(
-                self.judge, self.dimensions, self.fhir_client
+            summary=_generate_summary(scores, overall),
+            data_flow_disclosure=data_flow_statement(
+                self.judge, self.dimensions, self.fhir_client,
+                has_reference=case.reference_note is not None,
+                lookup_attempts=lookup_attempts,
             ),
             scribeval_version=__version__,
             reproducibility=_reproducibility_metadata(

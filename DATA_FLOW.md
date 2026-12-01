@@ -4,7 +4,7 @@ This document describes exactly what data Scribeval sends where during evaluatio
 
 ## What Data is Sent to the Anthropic API
 
-When using the default LLM judge (Claude), the following data is sent to Anthropic's API for each evaluation dimension:
+For standard scoring dimensions, the default LLM judge sends the following inputs to its configured Anthropic SDK host. The optional medication extraction prompt has a different input scope, described below.
 
 | Data | Sent? | Purpose |
 |------|-------|---------|
@@ -20,7 +20,7 @@ When using the default LLM judge (Claude), the following data is sent to Anthrop
 |------|-------|-------|
 | Patient identifiers | Not by Scribeval | But may be present in your input files |
 | File paths or system information | No | |
-| Previous evaluation results | No | Each evaluation is independent |
+| Prior evaluations | No | A JSON-format retry can include the current judge response and prompt. |
 | Your configuration settings | No | Only the model name is used in API calls |
 
 ## Optional: FHIR Terminology Server (medication_terminology dimension)
@@ -40,15 +40,15 @@ The `medication_terminology` dimension is **opt-in** and introduces a **second e
 | Extracted medication name strings | Yes | AMT lookup (e.g., `"amoxicillin"`) |
 | Consultation transcript | **NO** | Never transmitted to FHIR endpoint |
 | Full candidate note | **NO** | Never transmitted to FHIR endpoint |
-| Patient identifiers | **NO** | Never transmitted to FHIR endpoint |
+| Patient identifiers | No dedicated identifier field | A model can misclassify identifying text as a name. De-identify inputs before evaluation. |
 | Reference note | **NO** | Never transmitted to FHIR endpoint |
 
-The two phases are deliberately separated so the FHIR server only ever sees short medication strings:
+The two phases use separate prompts and requests:
 
-1. **Phase 1 (Anthropic API):** the LLM judge extracts medication mentions from the candidate final note
+1. **Phase 1 (configured judge):** the judge extracts medication mentions from the candidate final note
 2. **Phase 2 (FHIR server):** each extracted medication name is validated via `ValueSet/$expand` against AMT
 
-Only the strings produced by Phase 1 are passed to Phase 2. Patient context, transcript content, and clinical narrative never reach the FHIR endpoint.
+The evaluator checks every extracted name against its length and character rules before performing any lookup. These checks do not establish that a string is a medication or remove personal information. Strength, form and context fields are excluded from the FHIR request.
 
 ### Production guidance
 
@@ -57,9 +57,15 @@ Only the strings produced by Phase 1 are passed to Phase 2. Patient context, tra
 - Some Australian sites cannot send any clinical data outside their network — the entire dimension can be left disabled in those environments
 - The terminology server's data handling policy is its operator's responsibility, not Scribeval's
 
+### Extraction support and lookup counts
+
+The judge must return a medication list for extraction. The built-in ensemble merges scoring fields and the interactive human questionnaire collects scores. Neither supplies a medication list in normal operation. Use an extraction-capable judge for this dimension. An incompatible response yields a zero-confidence degraded result, and no lookup is made.
+
+The report records the number of names the evaluator submitted for lookup across its runs. A submitted request can fail before reaching the configured host. The report identifies the FHIR service by origin, excluding credentials, path and query.
+
 ### Graceful degradation
 
-If the FHIR endpoint is unreachable or times out, the `medication_terminology` dimension returns a degraded score (0.0 with confidence 0.0) and a warning finding. **Other dimensions are unaffected.** Scribeval will not silently retry or escalate.
+Each extracted name is searched separately. A paged search can request up to five pages of five candidates for that same name. Incomplete, malformed or unavailable results leave that name unassessed. Completed lookups for other names retain their results. Under rubric 1.1.0, an unassessed name contributes zero to the score and reduces confidence. If every lookup fails, both score and confidence are zero.
 
 ## Anthropic's Data Handling
 
@@ -96,10 +102,14 @@ Scribeval stores the following locally:
 
 ## Alternative: Local Evaluation
 
-To avoid sending clinical data to any external API, use the `ManualJudge` (human expert scoring mode, available in Phase 2). In this mode:
-- All evaluation is performed locally
-- No data is transmitted to any external service
-- A human expert scores each dimension using the CLI questionnaire
+The built-in `HumanJudge` supports local scoring. To keep the complete evaluation local,
+use the default dimensions with the standard terminal input and output. Enabling
+medication terminology with a configured FHIR endpoint allows external name lookups.
+
+An `EnsembleJudge` passes its prompt to **every** member, including members of nested
+ensembles. An Anthropic member therefore receives the prompt even if another member is
+a local human judge. Reports identify the built-in judge routes. For custom judges,
+check the implementation to establish where it processes inputs.
 
 ## Data Flow Diagram
 

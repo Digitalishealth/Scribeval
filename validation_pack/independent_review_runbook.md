@@ -105,6 +105,7 @@ python scripts/build_adjudication_packets.py \
 
 python scripts/import_adjudication_decisions.py \
   --consensus-pairs validation_pack/private_review_runs/consensus_calibration_pairs.json \
+  --corpus-manifest validation_pack/corpus/corpus_manifest.json \
   --adjudication-worksheet validation_pack/private_review_inputs/filled_adjudication_worksheet.csv \
   --reviewer-registry validation_pack/private_review_inputs/reviewer_registry.csv \
   --adjudicator-id <adjudicator_reviewer_id> \
@@ -132,3 +133,5 @@ python scripts/summarize_validation_goal_status.py \
   --output-json validation_pack/validation_goal_status.json \
   --output-md validation_pack/validation_goal_status.md
 ```
+
+Keep the generated `consensus_sha256` column when completing the worksheet. It links decisions to the original consensus ratings and detects changed inputs at import. For a legacy worksheet without this column, confirm the source run independently. Pass the same corpus manifest to packet generation and decision import.

@@ -223,6 +223,7 @@ python scripts/build_adjudication_packets.py \
     --output-dir <adjudication_packets_dir>
 python scripts/import_adjudication_decisions.py \
     --consensus-pairs <consensus_calibration_pairs.json> \
+    --corpus-manifest validation_pack/corpus/corpus_manifest.json \
     --adjudication-worksheet <filled_adjudication_worksheet.csv> \
     --reviewer-registry <reviewer_registry.csv> \
     --adjudicator-id <adjudicator_reviewer_id> \

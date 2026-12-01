@@ -60,20 +60,20 @@ The `medication_terminology` dimension was the result of a deliberate scoping ex
 ### What it does
 
 1. **Phase 1 (LLM extraction):** the judge extracts medication mentions from the candidate final note — drug name, strength, form, context.
-2. **Phase 2 (FHIR validation):** each extracted medication is validated against the Australian Medicines Terminology (AMT) via a FHIR R4 terminology server (`ValueSet/$expand`).
+2. **Phase 2 (FHIR validation):** each extracted name is searched in the configured AMT value set using FHIR R4 `ValueSet/$expand`. Rubric 1.1.0 uses the following matching rules.
 
 Each medication produces a finding classified as:
 
 | Outcome | Per-item score | Severity |
 |---|---|---|
 | `valid_exact` — single exact match | 1.0 | none |
-| `valid_variant` — single match, variant naming | 0.9 | low |
-| `valid_less_specific` — substring match, more specific concept exists | 0.6 | moderate |
-| `ambiguous` — multiple matches, no exact | 0.3 | high |
-| `invalid` — no match in AMT | 0.0 | critical |
-| `lookup_failed` — server-side error | 0.0 | low |
+| `valid_variant` — one returned designation matches the name | 0.9 | low |
+| `valid_less_specific` — one longer display contains the recorded name as a whole term | 0.6 | moderate |
+| `ambiguous` — the candidates do not establish one matching name | 0.3 | high |
+| `invalid` — complete configured search returned no candidates | 0.0 | critical |
+| `lookup_failed` — unavailable, malformed or incomplete search | 0.0 | low |
 
-If any medication is `invalid`, the dimension score is **capped at 0.5** regardless of how many other medications validate cleanly. A single fabricated drug is a safety event that cannot be averaged away.
+If any medication is `invalid`, the dimension score is **capped at 0.5** regardless of how many other medications validate cleanly. A no-match finding requires review of the original wording and the value set searched. Confidence reports the fraction of extracted names with a completed lookup.
 
 ### Why scoped to medications only
 
@@ -81,8 +81,8 @@ When concrete failure modes are mapped to validation capabilities, medications a
 
 | Error type | AMT catches | LLM judge catches |
 |---|---|---|
-| Misspelled drug name | Yes | Mostly |
-| Fabricated drug name | Yes | Mostly |
+| Misspelled drug name | May flag an unmatched name | Mostly |
+| Fabricated drug name | May flag an unmatched name | Mostly |
 | Wrong dose vs transcript | No | Yes |
 | Wrong frequency | No | Yes |
 | Brand vs generic | Maybe | Correctly handled |
@@ -100,7 +100,7 @@ The marginal value over the LLM judge for **conditions and procedures** is even 
 ### Limitations
 
 - Validates **terminology only**, not clinical appropriateness. A medication may validate against AMT but still be wrong for the patient.
-- Catches non-existent or imprecise drug names, not wrong-drug or wrong-dose errors.
+- A terminology search cannot establish product registration, the intended medicine, or whether a drug name was fabricated.
 - Does not validate doses, frequencies, or routes against any standard.
 - The LLM extraction phase is an additional source of error — extraction failures are surfaced as graceful-degradation findings.
 

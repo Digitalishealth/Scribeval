@@ -131,6 +131,7 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
     ):
         super().__init__(rubric=rubric, judge=judge)
         self.fhir_client = fhir_client
+        self.lookup_attempts = 0
 
     def build_prompt(self, case: EvaluationCase) -> str:
         """Build the extraction prompt (phase 1 only).
@@ -183,32 +184,35 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
             )
 
         # Phase 2: validate each medication against AMT via FHIR
-        try:
-            results = self._validate_medications(medications)
-        except FHIRUnreachableError as exc:
-            return self._degraded_score(
-                f"FHIR endpoint unreachable: {exc}",
-                raw_response=raw_extraction,
-            )
-
+        results = self._validate_medications(medications)
         return self._build_score(results, raw_extraction)
 
     def _parse_extraction(self, raw: str) -> list[ExtractedMedication]:
         """Parse the LLM extraction response into ExtractedMedication objects."""
         json_str = _extract_json(raw)
         data = json.loads(json_str)
-        meds = data.get("medications", [])
+        if not isinstance(data, dict):
+            raise TypeError("Expected an extraction object")
+        meds = data["medications"]
         if not isinstance(meds, list):
             raise TypeError(f"Expected 'medications' to be a list, got {type(meds)}")
+        for medication in meds:
+            if not isinstance(medication, dict):
+                raise TypeError("Expected a medication object")
+            name = medication.get("name")
+            if not isinstance(name, str) or not is_safe_medication_string(name.strip()):
+                raise TypeError("Medication name does not meet the terminology lookup format")
+            for field in ("strength", "form", "context"):
+                if medication.get(field) is not None and not isinstance(medication[field], str):
+                    raise TypeError(f"Expected text or null for medication {field}")
         return [
             ExtractedMedication(
-                name=str(m["name"]).strip(),
+                name=m["name"].strip(),
                 strength=(m.get("strength") or None),
                 form=(m.get("form") or None),
                 context=str(m.get("context", "other")),
             )
             for m in meds
-            if m.get("name")
         ]
 
     def _validate_medications(
@@ -216,15 +220,22 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
     ) -> list[tuple[ExtractedMedication, ValidationResult]]:
         """Validate each extracted medication against AMT.
 
-        Raises FHIRUnreachableError if the endpoint cannot be reached at all.
-        Individual lookup failures are captured per-medication, not raised.
+        Record connection failures per mention so completed lookups are retained.
         """
         assert self.fhir_client is not None
         results = []
         for med in medications:
             # Use the bare drug name for FHIR lookup — strength/form are
             # informational only and reduce match rates if included verbatim
-            result = self.fhir_client.validate_medication(med.name)
+            self.lookup_attempts += 1
+            try:
+                result = self.fhir_client.validate_medication(med.name)
+            except FHIRUnreachableError as exc:
+                result = ValidationResult(
+                    medication=med.name,
+                    outcome=ValidationOutcome.LOOKUP_FAILED,
+                    message=f"FHIR endpoint unreachable: {exc}",
+                )
             results.append((med, result))
         return results
 
@@ -258,7 +269,7 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
             [OUTCOME_SEVERITY[r.outcome] for _, r in results]
         )
 
-        reasoning = self._build_reasoning(results, mean_score)
+        reasoning = self._build_reasoning(results, mean_score, success_count)
 
         return DimensionScore(
             dimension=self.dimension,
@@ -289,9 +300,7 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
     def _format_finding_description(
         self, med: ExtractedMedication, result: ValidationResult
     ) -> str:
-        base = f"Medication '{med.name}'"
-        if med.strength:
-            base += f" {med.strength}"
+        base = f"Medication name '{med.name}'"
 
         outcome_text = {
             ValidationOutcome.VALID_EXACT: "validates exactly against AMT",
@@ -300,15 +309,19 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
                 "validates against AMT but a more specific concept exists"
             ),
             ValidationOutcome.AMBIGUOUS: (
-                "matches multiple AMT concepts — disambiguation needed"
+                "returned AMT candidates without a confirmed name match"
             ),
-            ValidationOutcome.INVALID: "does NOT validate against AMT",
+            ValidationOutcome.INVALID: "returned no match in the configured AMT search",
             ValidationOutcome.LOOKUP_FAILED: "could not be validated (lookup failed)",
         }[result.outcome]
 
         suffix = ""
-        if result.matched_display and result.outcome != ValidationOutcome.VALID_EXACT:
-            suffix = f" (closest AMT match: '{result.matched_display}')"
+        if result.matched_display and result.outcome in {
+            ValidationOutcome.VALID_VARIANT,
+            ValidationOutcome.VALID_LESS_SPECIFIC,
+            ValidationOutcome.AMBIGUOUS,
+        }:
+            suffix = f" (returned AMT concept: '{result.matched_display}')"
         elif result.message:
             suffix = f" — {result.message}"
 
@@ -319,14 +332,12 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
     ) -> str | None:
         if outcome == ValidationOutcome.INVALID:
             return (
-                "Medication name does not exist in AMT. May indicate a "
-                "fabricated drug, serious misspelling, or non-existent product. "
-                "Could lead to prescribing error or wrong-drug administration."
+                "Check the recorded name and the configured terminology source "
+                "before interpreting this unmatched term as a medication error."
             )
         if outcome == ValidationOutcome.AMBIGUOUS:
             return (
-                "Medication name is ambiguous in AMT. Risk of wrong-strength "
-                "or wrong-formulation dispensing if acted on without clarification."
+                "Verify the intended medication name against the terminology candidates."
             )
         if outcome == ValidationOutcome.VALID_LESS_SPECIFIC:
             return (
@@ -352,6 +363,7 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
         self,
         results: list[tuple[ExtractedMedication, ValidationResult]],
         score: float,
+        success_count: int,
     ) -> str:
         total = len(results)
         outcomes: dict[ValidationOutcome, int] = {}
@@ -360,22 +372,29 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
 
         parts = [
             f"Extracted {total} medication mention(s) from the candidate note. "
-            f"Validated each against AMT via FHIR $expand."
+            f"The configured AMT search returned a terminology result for "
+            f"{success_count} of {total} mention(s)."
         ]
         for outcome, count in outcomes.items():
             parts.append(f"  - {outcome.value}: {count}")
 
-        if any(r.outcome == ValidationOutcome.INVALID for _, r in results):
+        if success_count < total:
             parts.append(
-                "Score capped at 0.5 because at least one medication did not "
-                "validate (potential safety event)."
+                "Unresolved lookups contribute 0.0 to the rubric score. "
+                "Their medication names remain unassessed."
+            )
+            if success_count == 0:
+                parts.append("Evaluation degraded: no terminology results were available.")
+        if ValidationOutcome.INVALID in outcomes:
+            parts.append(
+                "The rubric caps the score at 0.5 because the configured search "
+                "returned no match for at least one name."
             )
 
         parts.append(f"Final dimension score: {score:.2f}/1.00")
         parts.append(
-            "NOTE: This evaluator validates terminology only, not clinical "
-            "appropriateness. A drug may validate against AMT but still be "
-            "wrong for the patient or context."
+            "The lookup assesses the medication name only. Dose, strength, form, "
+            "product registration and clinical appropriateness were not assessed."
         )
         return "\n".join(parts)
 
@@ -435,4 +454,4 @@ def is_safe_medication_string(s: str) -> bool:
     """
     if not s or len(s) > 200:
         return False
-    return bool(_SAFE_MED_PATTERN.match(s))
+    return bool(_SAFE_MED_PATTERN.fullmatch(s))

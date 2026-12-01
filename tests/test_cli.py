@@ -107,6 +107,23 @@ class TestCLI:
         assert "Anthropic API" in result.output
         assert "De-identify" in result.output
 
+    def test_medication_only_preview_and_evaluation_disclose_note_only(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("scribeval.cli.LLMJudge", CLIMockJudge)
+        monkeypatch.setenv("SCRIBEVAL_FHIR_TERMINOLOGY_URL", "https://example.invalid/private-path")
+        transcript, note, _ = _write_case_files(tmp_path)
+        runner = CliRunner()
+        preview = runner.invoke(main, ["show-data-flow", "--dimensions", "medication_terminology"])
+        run = runner.invoke(main, [
+            "evaluate", "--dimensions", "medication_terminology", "--transcript", str(transcript),
+            "--candidate-note", str(note), "--output", str(tmp_path / "report"),
+        ])
+        for result in [preview, run]:
+            assert result.exit_code == 0, result.output
+            assert "extraction" in result.output.lower()
+            assert "private-path" not in result.output
+            assert "transcript and candidate note will be sent" not in result.output.lower()
+        assert "scoring prompts include" not in preview.output.lower()
+
     def test_evaluate_missing_files(self):
         runner = CliRunner()
         result = runner.invoke(
