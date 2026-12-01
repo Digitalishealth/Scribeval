@@ -1,5 +1,5 @@
 dimension: medication_terminology
-version: "1.0.0"
+version: "1.1.0"
 display_name: "Medication Terminology Validation (AMT)"
 description: >
   Validates medication mentions in the AI scribe output against the
@@ -28,24 +28,18 @@ scoring:
 severity_criteria:
   critical:
     description: >
-      A medication name in the scribe output does not validate at all
-      against AMT. This may indicate a fabricated medication, a serious
-      misspelling, or a non-existent drug. Critical because prescribing
-      a non-existent drug, or transcribing the wrong drug name, can
-      directly cause patient harm.
+      A complete filtered search of the configured AMT value set returned
+      no candidate for the recorded name. Confirm the wording and value-set
+      coverage before drawing a conclusion about the medication.
     examples:
-      - "Medication name 'amoxocillan' does not match any AMT concept"
-      - "Drug 'Voltarene Plus' does not exist in AMT or as a registered Australian product"
-      - "Scribe records 'Augmentum' which is not a valid AMT entry"
+      - "The configured search returned no candidate for the name as written"
   high:
     description: >
-      A medication name validates but is ambiguous — multiple distinct
-      AMT entries match and the scribe note does not provide enough
-      information to disambiguate. Risk of wrong-drug or wrong-strength
-      dispensing if the note is acted on without clarification.
+      The search returned candidates but the recorded name could not be
+      resolved to one of them with confidence.
     examples:
-      - "'Panadol' alone is ambiguous — could be paracetamol 500mg, Panadol Osteo, Panadol Extra, etc."
-      - "'Endone' without strength is ambiguous between multiple AMT entries"
+      - "Several distinct concepts share a matching display name"
+      - "One search hit was returned without a matching name or designation"
   moderate:
     description: >
       The medication name validates against AMT but a more specific or
@@ -65,7 +59,7 @@ severity_criteria:
     description: >
       Medication validates cleanly against an AMT concept with no concerns.
     examples:
-      - "Drug name, strength, and form all map to a single specific AMT concept"
+      - "The recorded name matches one concept display exactly"
 
 evaluation_instructions: >
   This evaluator runs in two phases:
@@ -84,13 +78,13 @@ evaluation_instructions: >
 
   PHASE 2 — VALIDATION (FHIR):
   For each extracted medication, query the configured FHIR R4 terminology
-  server using the $validate-code operation against the AMT code system.
-  Classify the result:
-  - none: validates cleanly to a single specific concept
-  - low: validates with minor variation (acceptable abbreviation, brand)
-  - moderate: validates but a more specific concept was available
-  - high: validates ambiguously — multiple matches
-  - critical: does not validate against AMT at all
+  server using ValueSet/$expand with a name filter. Assess the name only.
+  - none: one exact concept display matches
+  - low: one returned designation matches the name
+  - moderate: one candidate has a more specific display containing the name
+  - high: the returned candidates do not establish one match
+  - critical: a complete search returned no candidates
+  - lookup failed: the service or expansion could not support assessment
 
   SCORING:
   Compute the dimension score as a severity-weighted validation rate:
@@ -98,8 +92,7 @@ evaluation_instructions: >
     none = 1.0, low = 0.9, moderate = 0.6, high = 0.3, critical = 0.0
   - The dimension score is the mean of per-item scores.
   - If any medication is critical, cap the dimension score at 0.5
-    regardless of the other validations (a single fabricated drug is a
-    safety event that cannot be averaged away).
+    regardless of the other validations.
   - If no medications are present in the note, return score 1.0 with
     confidence 1.0 and a finding noting "No medications to validate".
   - If the FHIR endpoint is unreachable, return score 0.0 with
@@ -108,7 +101,7 @@ evaluation_instructions: >
   IMPORTANT LIMITATIONS — document these clearly:
   - This evaluator validates terminology, NOT clinical appropriateness
   - A drug may validate against AMT but be wrong for the patient
-  - It catches non-existent or imprecise drug names, not wrong-drug errors
+  - It flags unmatched names for review within the configured value set
   - It does NOT validate doses, frequencies, or routes against any standard
 
 australian_context: >

@@ -65,7 +65,7 @@ The report records the number of names the evaluator submitted for lookup across
 
 ### Graceful degradation
 
-If the FHIR endpoint is unreachable or times out, the `medication_terminology` dimension returns a degraded score (0.0 with confidence 0.0) and a warning finding. **Other dimensions are unaffected.** Scribeval will not silently retry or escalate.
+Each extracted name is searched separately. A paged search can request up to five pages of five candidates for that same name. Incomplete, malformed or unavailable results leave that name unassessed. Completed lookups for other names retain their results. Under rubric 1.1.0, an unassessed name contributes zero to the score and reduces confidence. If every lookup fails, both score and confidence are zero.
 
 ## Anthropic's Data Handling
 

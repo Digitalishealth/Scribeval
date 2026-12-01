@@ -1,7 +1,7 @@
 """Minimal FHIR R4 terminology client for AMT medication validation.
 
 Implements a narrow subset of the FHIR R4 terminology service spec —
-specifically, the CodeSystem $validate-code and ValueSet $expand operations
+specifically, the filtered ValueSet $expand operation
 needed to validate medication names against the Australian Medicines
 Terminology (AMT). Does not implement the full FHIR client surface.
 
@@ -15,6 +15,7 @@ Privacy notes:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -31,6 +32,18 @@ AMT_VALUESET_URL = (
 SNOMED_CT_AU_SYSTEM = "http://snomed.info/sct"
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
+
+
+PAGE_SIZE = 5
+MAX_PAGES = 5
+INCOMPLETE_EXPANSION_MARKERS = {
+    "http://hl7.org/fhir/StructureDefinition/valueset-toocostly",
+    "http://hl7.org/fhir/StructureDefinition/valueset-unclosed",
+}
+
+
+class ExpansionError(ValueError):
+    """The server response cannot establish a complete set of candidates."""
 
 
 class FHIRUnreachableError(Exception):
@@ -59,12 +72,30 @@ class ValidationResult:
     message: str | None = None
 
 
+def _has_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_usable_candidate(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    designations = entry.get("designation", [])
+    return (
+        entry.get("system") == SNOMED_CT_AU_SYSTEM
+        and _has_text(entry.get("code"))
+        and _has_text(entry.get("display"))
+        and entry.get("abstract", False) is False
+        and entry.get("inactive", False) is False
+        and not entry.get("contains")
+        and isinstance(designations, list)
+        and all(isinstance(d, dict) and _has_text(d.get("value")) for d in designations)
+    )
+
+
 class FHIRTerminologyClient:
     """Minimal FHIR R4 terminology client targeting AMT.
 
-    Uses two operations:
-    - ValueSet $expand with a filter to find AMT concepts matching a string
-    - The match count and quality determine the validation outcome
+    Uses filtered ValueSet $expand to find candidate concepts for a name.
     """
 
     def __init__(
@@ -107,6 +138,9 @@ class FHIRTerminologyClient:
 
         try:
             matches = self._expand_with_filter(cleaned)
+            return self._classify_matches(medication, matches)
+        except ExpansionError as exc:
+            return ValidationResult(medication, ValidationOutcome.LOOKUP_FAILED, message=str(exc))
         except httpx.ConnectError as exc:
             raise FHIRUnreachableError(
                 f"Cannot reach FHIR endpoint {self.endpoint_origin}"
@@ -130,29 +164,71 @@ class FHIRTerminologyClient:
                 message=f"FHIR lookup error: {exc.__class__.__name__}",
             )
 
-        return self._classify_matches(medication, matches)
-
     def _expand_with_filter(self, filter_text: str) -> list[dict[str, Any]]:
         """Call ValueSet/$expand with a filter and return matching concepts."""
         url = f"{self.endpoint}/ValueSet/$expand"
         params = {
             "url": self.valueset_url,
             "filter": filter_text,
-            "count": 5,
-            "includeDesignations": "false",
+            "count": PAGE_SIZE,
+            "includeDesignations": "true",
+            "excludeNested": "true",
+            "excludeNotForUI": "true",
+            "activeOnly": "true",
         }
+        matches = []
+        codes = set()
+        expected_total = None
         with httpx.Client(timeout=self.timeout_seconds) as client:
-            response = client.get(url, params=params)
-            response.raise_for_status()
-            data = response.json()
+            for _ in range(MAX_PAGES):
+                offset = len(matches)
+                if offset:
+                    params["offset"] = offset
+                response = client.get(url, params=params)
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict) or data.get("resourceType") != "ValueSet":
+                    raise ExpansionError("FHIR response was not a ValueSet")
+                expansion = data.get("expansion")
+                if not isinstance(expansion, dict) or not _has_text(expansion.get("timestamp")):
+                    raise ExpansionError("FHIR response lacked a dated expansion")
+                if any(
+                    marker.get("url") in INCOMPLETE_EXPANSION_MARKERS
+                    and marker.get("valueBoolean") is not False
+                    for marker in expansion.get("extension", [])
+                ):
+                    raise ExpansionError("FHIR server marked the expansion incomplete")
+                page = expansion.get("contains", [])
+                if not isinstance(page, list):
+                    raise ExpansionError("FHIR expansion contained malformed candidates")
+                start = expansion.get("offset", 0)
+                if type(start) is not int or start != offset:
+                    raise ExpansionError("FHIR expansion returned an unexpected page")
+                total = expansion.get("total", expected_total)
+                if total is not None and (
+                    type(total) is not int
+                    or total < offset + len(page)
+                    or (expected_total is not None and total != expected_total)
+                ):
+                    raise ExpansionError("FHIR expansion returned an inconsistent total")
+                expected_total = total
+                for entry in page:
+                    if not _is_usable_candidate(entry):
+                        raise ExpansionError("FHIR expansion contained an unusable AMT candidate")
+                    if entry["code"] in codes:
+                        raise ExpansionError("FHIR expansion repeated a candidate")
+                    codes.add(entry["code"])
+                    matches.append(entry)
+                if total is not None and len(matches) == total:
+                    return matches
+                unpaged = "offset" not in expansion and len(page) < PAGE_SIZE
+                if total is None and (not page or unpaged):
+                    return matches
+                if not page:
+                    raise ExpansionError("FHIR expansion was incomplete")
+        raise ExpansionError("FHIR expansion exceeded the lookup page limit")
 
-        expansion = data.get("expansion", {})
-        contains = expansion.get("contains", [])
-        return contains
-
-    def _classify_matches(
-        self, medication: str, matches: list[dict[str, Any]]
-    ) -> ValidationResult:
+    def _classify_matches(self, medication: str, matches: list[dict[str, Any]]) -> ValidationResult:
         """Classify expansion matches into a ValidationOutcome."""
         match_count = len(matches)
 
@@ -164,38 +240,38 @@ class FHIRTerminologyClient:
                 message="No AMT concept matches this medication name",
             )
 
-        first_display = matches[0].get("display", "") or ""
-        normalised_input = medication.strip().lower()
-        normalised_match = first_display.strip().lower()
-
-        if match_count == 1:
-            if normalised_input == normalised_match:
-                outcome = ValidationOutcome.VALID_EXACT
-            elif normalised_input in normalised_match:
-                outcome = ValidationOutcome.VALID_LESS_SPECIFIC
-            else:
-                outcome = ValidationOutcome.VALID_VARIANT
+        normalised_input = medication.strip().casefold()
+        exact = [m for m in matches if m["display"].strip().casefold() == normalised_input]
+        if len(exact) == 1:
             return ValidationResult(
-                medication=medication,
-                outcome=outcome,
-                matched_display=first_display,
-                match_count=1,
+                medication, ValidationOutcome.VALID_EXACT, exact[0]["display"], match_count
             )
 
-        # Multiple matches — check if one is an exact match
-        for m in matches:
-            if (m.get("display", "") or "").strip().lower() == normalised_input:
-                return ValidationResult(
-                    medication=medication,
-                    outcome=ValidationOutcome.VALID_EXACT,
-                    matched_display=m.get("display"),
-                    match_count=match_count,
-                )
+        variants = [
+            m
+            for m in matches
+            if any(
+                designation["value"].strip().casefold() == normalised_input
+                for designation in m.get("designation", [])
+            )
+        ]
+        if not exact and len(variants) == 1:
+            return ValidationResult(
+                medication, ValidationOutcome.VALID_VARIANT, variants[0]["display"], match_count
+            )
+
+        display = matches[0]["display"]
+        if match_count == 1 and re.search(
+            rf"(?<!\w){re.escape(normalised_input)}(?!\w)", display.casefold()
+        ):
+            return ValidationResult(
+                medication, ValidationOutcome.VALID_LESS_SPECIFIC, display, match_count
+            )
 
         return ValidationResult(
-            medication=medication,
-            outcome=ValidationOutcome.AMBIGUOUS,
-            matched_display=first_display,
-            match_count=match_count,
-            message=f"{match_count} AMT concepts match — disambiguation needed",
+            medication,
+            ValidationOutcome.AMBIGUOUS,
+            display,
+            match_count,
+            "The filter results did not identify one confirmed name match",
         )
