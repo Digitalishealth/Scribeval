@@ -62,6 +62,12 @@ class LLMJudge(BaseJudge):
         return self._model
 
     @property
+    def api_host(self) -> str:
+        """Disclose the destination selected by the SDK, excluding URL credentials."""
+        host = self._client.base_url.host
+        return host if isinstance(host, str) and host else "configured SDK host"
+
+    @property
     def temperature(self) -> float:
         return self._temperature
 

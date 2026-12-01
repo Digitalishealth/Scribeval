@@ -77,6 +77,18 @@ class FHIRTerminologyClient:
         self.timeout_seconds = timeout_seconds
         self.valueset_url = valueset_url
 
+    @property
+    def endpoint_origin(self) -> str:
+        """Identify the configured service without credentials, query or private path."""
+        try:
+            url = httpx.URL(self.endpoint)
+        except httpx.InvalidURL:
+            return "unrecognised endpoint"
+        if url.scheme not in {"https", "http"} or not url.host:
+            return "unrecognised endpoint"
+        host = f"[{url.host}]" if ":" in url.host else url.host
+        return f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
+
     def validate_medication(self, medication: str) -> ValidationResult:
         """Validate a medication name against AMT.
 
@@ -97,7 +109,7 @@ class FHIRTerminologyClient:
             matches = self._expand_with_filter(cleaned)
         except httpx.ConnectError as exc:
             raise FHIRUnreachableError(
-                f"Cannot reach FHIR endpoint {self.endpoint}: {exc}"
+                f"Cannot reach FHIR endpoint {self.endpoint_origin}"
             ) from exc
         except httpx.TimeoutException:
             return ValidationResult(
