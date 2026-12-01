@@ -14,6 +14,11 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from build_adjudication_packets import (  # noqa: E402
+    checked_consensus_rows,
+    consensus_digest,
+    load_corpus,
+)
 from build_consensus_validation_ratings import consensus_summary, report_markdown  # noqa: E402
 from import_validation_ratings import (  # noqa: E402
     load_reviewer_registry,
@@ -52,7 +57,7 @@ def decision_key(row: dict[str, str]) -> tuple[str, str, str]:
 
 
 def load_adjudication_decisions(
-    worksheet: Path,
+    worksheet: Path, expected_digest: str | None = None,
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
     decisions: dict[tuple[str, str, str], dict[str, Any]] = {}
     with worksheet.open(newline="") as handle:
@@ -73,6 +78,9 @@ def load_adjudication_decisions(
                 continue
             if not score_text or not severity_text:
                 raise ValueError(f"Adjudication row {row_index} has incomplete decision")
+            if ("consensus_sha256" in fieldnames and expected_digest is not None
+                    and row.get("consensus_sha256") != expected_digest):
+                raise ValueError(f"Row {row_index} belongs to different consensus input")
             if key in decisions:
                 raise ValueError(
                     "Duplicate adjudication decision for "
@@ -124,6 +132,7 @@ def apply_adjudication_decisions(
     *,
     consensus_pairs_path: Path,
     adjudication_worksheet: Path,
+    corpus_manifest: Path | None = None,
     reviewer_registry: Path | None = None,
     adjudicator_id: str | None = None,
     require_qualified_adjudicator: bool = False,
@@ -131,8 +140,9 @@ def apply_adjudication_decisions(
     raw_pairs = load_json(consensus_pairs_path)
     if not isinstance(raw_pairs, list):
         raise ValueError("Consensus pairs input must be a JSON list")
-    consensus_pairs = [dict(pair) for pair in raw_pairs]
-    decisions = load_adjudication_decisions(adjudication_worksheet)
+    corpus = load_corpus(corpus_manifest) if corpus_manifest is not None else None
+    consensus_pairs = checked_consensus_rows(raw_pairs, corpus)
+    decisions = load_adjudication_decisions(adjudication_worksheet, consensus_digest(raw_pairs))
     validated_adjudicator_id = validate_adjudicator(
         reviewer_registry=reviewer_registry,
         adjudicator_id=adjudicator_id,
@@ -187,6 +197,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--output-summary-json", required=True, type=Path)
     parser.add_argument("--output-summary-md", required=True, type=Path)
+    parser.add_argument("--corpus-manifest", type=Path,
+                        help="Verify each blinded label and submission ID against the case corpus.")
     parser.add_argument("--reviewer-registry", type=Path)
     parser.add_argument("--adjudicator-id")
     parser.add_argument(
@@ -206,6 +218,7 @@ def main() -> int:
         pairs, resolved_count = apply_adjudication_decisions(
             consensus_pairs_path=args.consensus_pairs,
             adjudication_worksheet=args.adjudication_worksheet,
+            corpus_manifest=args.corpus_manifest,
             reviewer_registry=args.reviewer_registry,
             adjudicator_id=args.adjudicator_id,
             require_qualified_adjudicator=args.require_qualified_adjudicator,

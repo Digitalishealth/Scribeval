@@ -123,13 +123,68 @@ def consensus_report_markdown(*, run_id: str, pairs: list[dict[str, Any]]) -> st
     )
 
 
-def consensus_pair_key(pair: dict[str, Any]) -> tuple[str, str, str, str]:
-    return (
-        str(pair.get("case_id", "")),
-        str(pair.get("submission_id", "")),
-        str(pair.get("blind_label", "")),
-        str(pair.get("dimension", "")),
-    )
+def index_consensus_pairs(
+    pairs: list[dict[str, Any]], source: str,
+) -> dict[tuple[str, ...], dict[str, Any]]:
+    indexed = {}
+    for row, pair in enumerate(pairs, start=1):
+        if not isinstance(pair, dict):
+            raise ValueError(f"{source} consensus pair {row} must be an object")
+        fields = ("case_id", "submission_id", "blind_label", "dimension")
+        key = tuple(pair.get(field) for field in fields)
+        if not all(isinstance(value, str) and value.strip() for value in key):
+            raise ValueError(f"{source} consensus pair {row} has incomplete identity")
+        if key in indexed:
+            raise ValueError(f"Duplicate {source} consensus pair: {'/'.join(key)}")
+        indexed[key] = pair
+    return indexed
+
+
+def validate_adjudicated_pair(pair: dict[str, Any], original: dict[str, Any]) -> None:
+    from import_validation_ratings import validate_score, validate_severity
+
+    label = f"{original['case_id']}/{original['submission_id']}/{original['dimension']}"
+    if pair.get("adjudication_required") is not False:
+        raise ValueError(f"Adjudicated consensus pair {label} requires a resolved boolean flag")
+    expected = original.copy()
+    if original["adjudication_required"]:
+        score = pair.get("human_score")
+        if type(score) not in (int, float):
+            raise ValueError(f"Adjudicated score for {label} must be a JSON number")
+        validate_score(score, label)
+        severity = validate_severity(pair.get("human_severity"), label)
+        decision = pair.get("adjudication_decision")
+        if not isinstance(decision, str) or not decision.strip():
+            raise ValueError(f"Missing adjudication decision for {label}")
+        comments_present = pair.get("adjudicator_comments_present")
+        if type(comments_present) is not bool:
+            raise ValueError(f"Invalid adjudicator comments flag for {label}")
+        expected.update(
+            human_score=score,
+            human_severity=severity,
+            pre_adjudication_human_score=original["human_score"],
+            pre_adjudication_human_severity=original["human_severity"],
+            consensus_method="adjudicator_resolved_consensus",
+            adjudication_required=False,
+            adjudicated=True,
+            adjudication_decision=decision,
+            adjudicator_comments_present=comments_present,
+        )
+        if "adjudicator_id" in pair:
+            adjudicator = pair["adjudicator_id"]
+            if not isinstance(adjudicator, str) or not adjudicator.strip():
+                raise ValueError(f"Invalid adjudicator ID for {label}")
+            expected["adjudicator_id"] = adjudicator
+    elif pair.get("adjudicated") is True:
+        # Older bundles record a confirmed uncontested rating with these two fields.
+        expected.update(adjudicated=True, consensus_method="adjudicator_resolved_consensus")
+
+    if pair.keys() != expected.keys():
+        raise ValueError(f"Adjudication changed the evidence fields for {label}")
+    for field, value in expected.items():
+        # JSON booleans must not compare equal to numerical ratings or counts.
+        if pair[field] != value or isinstance(pair[field], bool) != isinstance(value, bool):
+            raise ValueError(f"Adjudication changed {field} for {label}")
 
 
 def load_adjudicated_consensus_pairs(
@@ -140,32 +195,13 @@ def load_adjudicated_consensus_pairs(
     raw_pairs = load_json(adjudicated_consensus_pairs)
     if not isinstance(raw_pairs, list) or not raw_pairs:
         raise ValueError("--adjudicated-consensus-pairs must be a non-empty JSON list")
-    pairs = [dict(pair) for pair in raw_pairs]
-    computed_keys = {consensus_pair_key(pair) for pair in computed_consensus_pairs}
-    adjudicated_keys = {consensus_pair_key(pair) for pair in pairs}
-    if adjudicated_keys != computed_keys:
-        missing = sorted(computed_keys - adjudicated_keys)
-        extra = sorted(adjudicated_keys - computed_keys)
-        if missing:
-            key = missing[0]
-            raise ValueError(
-                "Adjudicated consensus pairs are missing "
-                f"{key[0]}/{key[1]}/{key[3]}"
-            )
-        key = extra[0]
-        raise ValueError(
-            "Adjudicated consensus pairs contain unknown "
-            f"{key[0]}/{key[1]}/{key[3]}"
-        )
-    for index, pair in enumerate(pairs, start=1):
-        if "adjudication_required" not in pair:
-            raise ValueError(f"Adjudicated consensus pair {index} missing adjudication flag")
-        if pair.get("adjudication_required") is True:
-            raise ValueError(
-                "Adjudicated consensus pairs still contain unresolved adjudication "
-                f"at row {index}"
-            )
-    return pairs
+    computed = index_consensus_pairs(computed_consensus_pairs, "computed")
+    adjudicated = index_consensus_pairs(raw_pairs, "adjudicated")
+    if computed.keys() != adjudicated.keys():
+        raise ValueError("Adjudicated consensus pairs do not match the computed row identities")
+    for key, pair in adjudicated.items():
+        validate_adjudicated_pair(pair, computed[key])
+    return raw_pairs
 
 
 def build_review_materials_provenance(

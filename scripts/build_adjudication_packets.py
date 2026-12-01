@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import sys
 from collections import defaultdict
@@ -22,6 +23,7 @@ DEFAULT_OUTPUT_DIR = ROOT / "validation_pack" / "adjudication_packets"
 BENCHMARK_UNIT = "whole transcript -> final note quality score"
 
 ADJUDICATION_FIELDS = [
+    "consensus_sha256",
     "case_id",
     "blinded_submission",
     "dimension",
@@ -75,8 +77,14 @@ def load_corpus(corpus_manifest: Path) -> dict[str, Any]:
     for rel_path in manifest.get("case_files", []):
         case = load_json(corpus_root / rel_path)
         case_id = case["case_id"]
+        if case_id in cases:
+            raise ValueError(f"Duplicate corpus case: {case_id}")
         cases[case_id] = case
         for submission in case.get("candidate_notes", []):
+            if (case_id, submission["blind_label"]) in submissions:
+                raise ValueError(f"Duplicate corpus blind label in {case_id}")
+            if (case_id, submission["submission_id"]) in submissions_by_id:
+                raise ValueError(f"Duplicate corpus submission ID in {case_id}")
             submissions[(case_id, submission["blind_label"])] = submission
             submissions_by_id[(case_id, submission["submission_id"])] = submission
     return {
@@ -87,34 +95,55 @@ def load_corpus(corpus_manifest: Path) -> dict[str, Any]:
     }
 
 
-def disputed_pairs(consensus_pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        pair
-        for pair in consensus_pairs
-        if isinstance(pair, dict) and pair.get("adjudication_required") is True
-    ]
-
-
 def resolve_submission(
     pair: dict[str, Any],
     corpus: dict[str, Any],
 ) -> dict[str, Any]:
     case_id = pair.get("case_id")
-    blind_label = pair.get("blind_label")
-    submission_id = pair.get("submission_id")
-    submission = corpus["submissions"].get((case_id, blind_label))
-    if submission is None and submission_id:
-        submission = corpus["submissions_by_id"].get((case_id, submission_id))
+    label = pair.get("blind_label")
+    identifier = pair.get("submission_id")
+    by_label = corpus["submissions"].get((case_id, label))
+    by_id = corpus["submissions_by_id"].get((case_id, identifier))
+    if (label and by_label is None) or (identifier and by_id is None):
+        raise ValueError(f"Unknown corpus submission in {case_id}")
+    if by_label is not None and by_id is not None and by_label is not by_id:
+        raise ValueError(f"Conflicting submission identity in {case_id}")
+    submission = by_label or by_id
     if submission is None:
-        raise ValueError(f"Unknown corpus submission for {case_id}/{blind_label}")
+        raise ValueError(f"Missing submission identity in {case_id}")
     return submission
+
+
+def consensus_digest(rows: list[dict[str, Any]]) -> str:
+    payload = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def checked_consensus_rows(
+    rows: list[dict[str, Any]], corpus: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    seen = set()
+    checked = []
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("adjudication_required")) is not bool:
+            raise ValueError("Consensus rows require a boolean adjudication flag")
+        if corpus is not None:
+            note = resolve_submission(row, corpus)
+            row = dict(row, blind_label=note["blind_label"], submission_id=note["submission_id"])
+        key = (row.get("case_id"), row.get("blind_label"), row.get("dimension"))
+        if not all(isinstance(part, str) and part.strip() for part in key):
+            raise ValueError("A consensus row needs a case, blinded submission and dimension")
+        if key in seen:
+            raise ValueError(f"Duplicate consensus rating: {'/'.join(key)}")
+        seen.add(key)
+        checked.append(row)
+    return checked
 
 
 def validate_pair(pair: dict[str, Any], corpus: dict[str, Any]) -> None:
     case_id = pair.get("case_id")
     if case_id not in corpus["cases"]:
         raise ValueError(f"Unknown corpus case in consensus pair: {case_id}")
-    resolve_submission(pair, corpus)
     for key in (
         "dimension",
         "reviewer_count",
@@ -264,11 +293,13 @@ def build_adjudication_packets(
     if not isinstance(raw_pairs, list):
         raise ValueError("Consensus pairs input must be a JSON list")
     corpus = load_corpus(corpus_manifest)
-    pairs = disputed_pairs(raw_pairs)
+    checked = checked_consensus_rows(raw_pairs, corpus)
+    pairs = [pair for pair in checked if pair["adjudication_required"]]
     for pair in pairs:
         validate_pair(pair, corpus)
 
-    worksheet_rows = [worksheet_row(pair, corpus) for pair in pairs]
+    digest = consensus_digest(raw_pairs)
+    worksheet_rows = [dict(worksheet_row(pair, corpus), consensus_sha256=digest) for pair in pairs]
     worksheet_path = output_dir / "adjudication_worksheet.csv"
     write_worksheet(worksheet_path, worksheet_rows)
     packet_files = write_packets(output_dir=output_dir, pairs=pairs, corpus=corpus)
