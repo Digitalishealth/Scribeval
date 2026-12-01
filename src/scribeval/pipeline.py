@@ -14,6 +14,7 @@ from scribeval.evaluators import (
     OPT_IN_DIMENSIONS,
     get_evaluator,
 )
+from scribeval.evaluators.medication_terminology import MedicationTerminologyEvaluator
 from scribeval.judges.base import BaseJudge
 from scribeval.judges.ensemble import EnsembleJudge
 from scribeval.judges.human import HumanJudge
@@ -26,6 +27,7 @@ from scribeval.models.report import (
     EvaluationReport,
 )
 from scribeval.models.score import DimensionScore, SeverityLevel
+from scribeval.profiling import ProfilingJudge
 from scribeval.reproducibility import ReproducibilityMetadata, content_hash
 from scribeval.rubrics.loader import RubricSchema, load_all_rubrics
 
@@ -162,12 +164,11 @@ def _compute_overall_severity(scores: list[DimensionScore]) -> SeverityLevel:
     return worst
 
 
-def _generate_summary(scores: list[DimensionScore]) -> str:
+def _generate_summary(scores: list[DimensionScore], overall: float) -> str:
     """Generate a human-readable summary of evaluation results."""
     if not scores:
         return "No dimensions evaluated."
 
-    overall = _compute_overall_score(scores)
     worst = _compute_overall_severity(scores)
     penalty = compute_severity_penalty(scores)
 
@@ -216,27 +217,30 @@ def _generate_summary(scores: list[DimensionScore]) -> str:
 
 
 def _judge_data_flow(judge: BaseJudge, inputs: str) -> str:
-    if isinstance(judge, EnsembleJudge):
+    if type(judge) is ProfilingJudge:
+        return _judge_data_flow(judge.inner, inputs)
+    if type(judge) is EnsembleJudge:
         return "\n".join(_judge_data_flow(member, inputs) for member in judge.inner_judges)
-    if isinstance(judge, LLMJudge):
+    if type(judge) is LLMJudge:
+        return f"Anthropic SDK ({judge.api_host}, {judge.judge_model}): {inputs}."
+    if type(judge) is HumanJudge:
         return (
-            f"Anthropic API ({judge.judge_model}): {inputs}. "
-            "Anthropic’s data retention policy applies (https://www.anthropic.com/policies)."
+            f"Built-in human judge: {inputs}. "
+            "Interactive review uses the configured input and output."
         )
-    if isinstance(judge, HumanJudge):
-        return f"Built-in human judge (local scoring): {inputs}."
     return (
         f"Custom judge ({judge.judge_type}): {inputs}. "
         "Its processing location and external recipients are unknown to Scribeval."
     )
 
 
-def _data_flow_statement(
+def data_flow_statement(
     judge: BaseJudge,
     dimensions: list[str],
     fhir_client: FHIRTerminologyClient | None = None,
     *,
     has_reference: bool,
+    lookup_attempts: int | None = None,
 ) -> str:
     """Describe judge inputs and the configured terminology route for this case."""
     uses_terminology = "medication_terminology" in dimensions
@@ -244,6 +248,11 @@ def _data_flow_statement(
         inputs = "consultation transcript, candidate final note and scoring criteria"
         if has_reference:
             inputs += ", with the reference note as adjudication context"
+        if uses_terminology and fhir_client is not None:
+            inputs += (
+                "; a separate extraction prompt contains the candidate note "
+                "and medication extraction instructions only"
+            )
     elif uses_terminology and fhir_client is not None:
         inputs = "candidate final note and medication extraction instructions"
     else:
@@ -252,10 +261,14 @@ def _data_flow_statement(
     parts = [_judge_data_flow(judge, inputs)]
     if uses_terminology and fhir_client is not None:
         parts.append(
-            f"FHIR terminology endpoint ({fhir_client.endpoint}): "
+            f"FHIR terminology endpoint ({fhir_client.endpoint_origin}): "
             "configured for extracted medication name lookups. No lookup is needed "
             "when extraction returns no medications."
         )
+        if lookup_attempts is not None:
+            parts.append(f"Medication name lookups attempted by the evaluator: {lookup_attempts}.")
+    if uses_terminology and fhir_client is None:
+        parts.append("Medication terminology was unavailable. No extraction or lookup ran.")
     return "\n\n".join(parts)
 
 
@@ -423,6 +436,7 @@ class EvaluationPipeline:
         weight_multiplier is applied when computing the overall score.
         """
         scores: list[DimensionScore] = []
+        lookup_attempts = 0
         run_stats: list[DimensionRunStatistics] = []
         consultation_type = case.consultation_type.value
 
@@ -444,13 +458,15 @@ class EvaluationPipeline:
             )
             if self.runs == 1:
                 scores.append(evaluator.evaluate(case))
-                continue
+            else:
+                per_run = [evaluator.evaluate(case) for _ in range(self.runs)]
+                averaged, stats = _aggregate_run_scores(dim, per_run)
+                scores.append(averaged)
+                run_stats.append(stats)
+            if isinstance(evaluator, MedicationTerminologyEvaluator):
+                lookup_attempts += evaluator.lookup_attempts
 
-            per_run = [evaluator.evaluate(case) for _ in range(self.runs)]
-            averaged, stats = _aggregate_run_scores(dim, per_run)
-            scores.append(averaged)
-            run_stats.append(stats)
-
+        overall = _compute_overall_score(scores, specialty_multipliers)
         return EvaluationReport(
             report_id=_generate_id(),
             case_id=case.case_id,
@@ -458,12 +474,13 @@ class EvaluationPipeline:
             candidate_label=case.scribe_note.scribe_product,
             consultation_type=consultation_type,
             dimension_scores=scores,
-            overall_score=_compute_overall_score(scores, specialty_multipliers),
+            overall_score=overall,
             overall_severity=_compute_overall_severity(scores),
-            summary=_generate_summary(scores),
-            data_flow_disclosure=_data_flow_statement(
+            summary=_generate_summary(scores, overall),
+            data_flow_disclosure=data_flow_statement(
                 self.judge, self.dimensions, self.fhir_client,
                 has_reference=case.reference_note is not None,
+                lookup_attempts=lookup_attempts,
             ),
             scribeval_version=__version__,
             reproducibility=_reproducibility_metadata(

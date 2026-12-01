@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
-from scribeval.clients.fhir import FHIRTerminologyClient
+from scribeval.clients.fhir import FHIRTerminologyClient, ValidationOutcome, ValidationResult
 from scribeval.judges.ensemble import EnsembleJudge
 from scribeval.judges.human import HumanJudge
 from scribeval.judges.llm import LLMJudge
-from scribeval.models.case import EvaluationCase
+from scribeval.models.case import EvaluationCase, ReferenceNote
 from scribeval.models.score import SeverityLevel
 from scribeval.pipeline import (
     EvaluationPipeline,
@@ -17,6 +18,8 @@ from scribeval.pipeline import (
     _compute_overall_severity,
     compute_severity_penalty,
 )
+from scribeval.profiling import ProfilingJudge
+from scribeval.rubrics.loader import SpecialtyOverlay
 from tests.conftest import MockJudge
 
 
@@ -345,3 +348,40 @@ class TestSeverityPenalty:
         overall = _compute_overall_score(scores)
         # Base: 0.8, penalty: 0.20, adjusted: 0.8 * 0.80 = 0.64
         assert abs(overall - 0.64) < 0.01
+
+
+def test_mixed_disclosure_matches_prompts_lookups_and_weighted_summary(sample_case, rubrics_dir):
+    sample_case.reference_note = ReferenceNote(content="Synthetic adjudication text.")
+    fhir = FHIRTerminologyClient("https://example.invalid:8443/private-path")
+    result = ValidationResult(medication="amoxicillin", outcome=ValidationOutcome.VALID_EXACT)
+    responses = [
+        MockJudge({"score": 0.2, "confidence": 1, "findings": [], "severity_summary": "none",
+                   "reasoning": "Synthetic scoring."}).evaluate(""),
+        json.dumps({"medications": [{"name": "amoxicillin", "strength": "500 mg"}]}),
+    ]
+    with patch("scribeval.judges.llm.anthropic.Anthropic") as sdk, patch.object(
+        LLMJudge, "evaluate", side_effect=responses
+    ) as evaluate, patch.object(fhir, "validate_medication", return_value=result) as lookup:
+        sdk.return_value.base_url.host = "configured.example.invalid"
+        pipeline = EvaluationPipeline(
+            ["omission", "medication_terminology"], ProfilingJudge(LLMJudge()), rubrics_dir, fhir,
+        )
+        pipeline.rubrics["omission"].specialty_overlays[sample_case.consultation_type.value] = (
+            SpecialtyOverlay(weight_multiplier=4)
+        )
+        report = pipeline.evaluate_case(sample_case)
+
+    scoring, extraction = [call.args[0] for call in evaluate.call_args_list]
+    assert sample_case.transcript.content in scoring
+    assert sample_case.reference_note.content in scoring
+    assert sample_case.scribe_note.content in scoring
+    assert sample_case.scribe_note.content in extraction
+    assert sample_case.transcript.content not in extraction
+    assert sample_case.reference_note.content not in extraction
+    lookup.assert_called_once_with("amoxicillin")
+    assert "configured.example.invalid" in report.data_flow_disclosure
+    assert "separate extraction prompt" in report.data_flow_disclosure
+    assert "example.invalid:8443" in report.data_flow_disclosure
+    assert "lookups attempted by the evaluator: 1" in report.data_flow_disclosure
+    assert "private-path" not in report.data_flow_disclosure
+    assert report.summary.startswith(f"Overall score: {report.overall_score:.2f}/")

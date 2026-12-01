@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -502,6 +503,20 @@ class TestMedicationTerminologyEvaluator:
         result = evaluator.evaluate(_make_case("Synthetic note"))
         assert result.confidence == 0 and result.score == 0
         assert "Failed to parse" in result.reasoning
+
+    @pytest.mark.parametrize("bad", [
+        {"name": "name\nsynthetic metadata"}, {"name": "x" * 201},
+        {"name": "example", "strength": 500}, {"name": "example", "form": ["tablet"]},
+        {"name": "example", "context": {"value": "history"}},
+    ])
+    def test_rejects_entire_invalid_extraction_before_lookup(self, med_rubric, bad):
+        judge = StubJudge(json.dumps({"medications": [{"name": "amoxicillin"}, bad]}))
+        client = FakeFHIRClient()
+        with patch.object(client, "validate_medication") as lookup:
+            evaluator = MedicationTerminologyEvaluator(med_rubric, judge, client)
+            result = evaluator.evaluate(_make_case("Synthetic note"))
+        assert (result.score, result.confidence) == (0, 0)
+        lookup.assert_not_called()
 
     def test_extraction_prompt_does_not_include_transcript(self, med_rubric):
         """Privacy: the extraction prompt must use only the scribe note,

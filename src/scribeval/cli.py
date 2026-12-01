@@ -29,7 +29,7 @@ from scribeval.models.case import (
 )
 from scribeval.models.report import EvaluationReport
 from scribeval.models.score import SeverityLevel
-from scribeval.pipeline import EvaluationPipeline
+from scribeval.pipeline import EvaluationPipeline, data_flow_statement
 from scribeval.profiling import ProfilingJudge
 from scribeval.reporting.benchmark_report import (
     render_benchmark_json,
@@ -210,15 +210,11 @@ def evaluate(
     # Show data flow before evaluation
     console.print("\n[bold]Data Flow Disclosure[/bold]")
     console.print(
-        f"  Transcript and candidate note will be sent to {judge_model} via Anthropic API."
+        data_flow_statement(
+            judge, dim_list, fhir_client, has_reference=case.reference_note is not None,
+        ),
+        markup=False,
     )
-    if reference_note:
-        console.print("  Reference note will also be sent as optional adjudication context.")
-    if fhir_client is not None:
-        console.print(
-            f"  Extracted medication names (no transcript, no PHI) will be "
-            f"sent to FHIR terminology server: {fhir_client.endpoint}"
-        )
     console.print()
 
     # Run evaluation
@@ -383,13 +379,15 @@ def show_data_flow(model: str | None, dimensions: str | None) -> None:
 
     console.print("[bold]Scribeval Data Flow Disclosure[/bold]\n")
 
-    console.print("[bold]Service 1: Anthropic API (always used)[/bold]")
-    console.print("[bold]What is sent to the Anthropic API:[/bold]")
-    console.print("  1. The consultation transcript (full text)")
-    console.print("  2. The candidate final note (full text)")
-    console.print("  3. The reference note, if provided as adjudication context (full text)")
-    console.print("  4. The evaluation rubric (scoring criteria)")
-    console.print(f"  5. Model: {judge_model}")
+    console.print(f"[bold]Service 1: configured Anthropic API client ({judge_model})[/bold]")
+    if any(dim != "medication_terminology" for dim in dim_list):
+        console.print(
+            "  Scoring prompts include the consultation transcript, candidate final note, "
+            "scoring criteria and the reference note if provided."
+        )
+    if will_use_fhir:
+        console.print("  The medication extraction prompt contains the candidate final note "
+                      "and extraction instructions only. A configured FHIR endpoint is required.")
     console.print()
 
     if will_use_fhir:
@@ -397,15 +395,17 @@ def show_data_flow(model: str | None, dimensions: str | None) -> None:
             "[bold]Service 2: FHIR Terminology Server "
             "(used by medication_terminology)[/bold]"
         )
-        console.print(
-            f"  Endpoint: {settings.fhir_terminology_url or '(not configured)'}"
+        origin = (
+            FHIRTerminologyClient(settings.fhir_terminology_url).endpoint_origin
+            if settings.fhir_terminology_url else "(not configured)"
         )
+        console.print(f"  Endpoint: {origin}", markup=False)
         console.print("[bold]What is sent to the FHIR server:[/bold]")
         console.print("  - Extracted medication name strings only (e.g. 'amoxicillin')")
         console.print("[bold]What is NOT sent to the FHIR server:[/bold]")
         console.print("  - The consultation transcript")
         console.print("  - The full candidate note")
-        console.print("  - Patient identifiers or other clinical context")
+        console.print("  Extraction can misclassify text. De-identify inputs before evaluation.")
         console.print(
             "  - There is NO default endpoint. Set "
             "SCRIBEVAL_FHIR_TERMINOLOGY_URL to a private Ontoserver, or "

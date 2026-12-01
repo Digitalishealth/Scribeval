@@ -131,6 +131,7 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
     ):
         super().__init__(rubric=rubric, judge=judge)
         self.fhir_client = fhir_client
+        self.lookup_attempts = 0
 
     def build_prompt(self, case: EvaluationCase) -> str:
         """Build the extraction prompt (phase 1 only).
@@ -206,8 +207,11 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
             if not isinstance(medication, dict):
                 raise TypeError("Expected a medication object")
             name = medication.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise TypeError("Expected a non-empty medication name")
+            if not isinstance(name, str) or not is_safe_medication_string(name.strip()):
+                raise TypeError("Medication name does not meet the terminology lookup format")
+            for field in ("strength", "form", "context"):
+                if medication.get(field) is not None and not isinstance(medication[field], str):
+                    raise TypeError(f"Expected text or null for medication {field}")
         return [
             ExtractedMedication(
                 name=m["name"].strip(),
@@ -231,6 +235,7 @@ class MedicationTerminologyEvaluator(BaseEvaluator):
         for med in medications:
             # Use the bare drug name for FHIR lookup — strength/form are
             # informational only and reduce match rates if included verbatim
+            self.lookup_attempts += 1
             result = self.fhir_client.validate_medication(med.name)
             results.append((med, result))
         return results
@@ -442,4 +447,4 @@ def is_safe_medication_string(s: str) -> bool:
     """
     if not s or len(s) > 200:
         return False
-    return bool(_SAFE_MED_PATTERN.match(s))
+    return bool(_SAFE_MED_PATTERN.fullmatch(s))
